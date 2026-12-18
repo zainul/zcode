@@ -4,6 +4,7 @@
 //! which tools exist, where sessions and reports are written. Nothing below
 //! the interface layer knows any of it — `app` sees port trait objects only.
 
+mod checks;
 pub mod clipboard;
 pub mod emit;
 pub mod out;
@@ -183,6 +184,20 @@ pub struct RunArgs {
     /// provider refused as too long (FR-CTX-12).
     #[arg(long)]
     pub no_compact: bool,
+    /// After every step that changes a file, run this shell command in the
+    /// workspace and append its result to that step's tool output
+    /// (overrides `[checks] after_edit`).
+    #[arg(long = "after-edit", value_name = "CMD")]
+    pub after_edit: Option<String>,
+    /// When the model ends its turn, run this shell command in the
+    /// workspace; if it fails, its output goes back to the model and the run
+    /// continues (overrides `[checks] on_finish`).
+    #[arg(long = "check", value_name = "CMD")]
+    pub check: Option<String>,
+    /// How many failed `--check` runs go back to the model before the run
+    /// ends anyway (overrides `[checks] finish_attempts`).
+    #[arg(long = "check-attempts", value_name = "N")]
+    pub check_attempts: Option<u32>,
 }
 
 #[derive(clap::Args)]
@@ -448,7 +463,28 @@ pub(crate) fn loop_guard(cfg: &Config) -> Option<app::LoopGuard> {
     cfg.loop_guard.enabled.then_some(app::LoopGuard {
         warn_after: cfg.loop_guard.warn_after,
         stop_after: cfg.loop_guard.stop_after,
+        near_repeats: cfg.loop_guard.near_repeats,
     })
+}
+
+/// The `[checks]` the agent loop should run.
+pub(crate) fn checks(cfg: &Config) -> app::Checks {
+    app::Checks {
+        after_edit: cfg.checks.after_edit.clone(),
+        on_finish: cfg.checks.on_finish.clone(),
+        finish_attempts: cfg.checks.finish_attempts,
+    }
+}
+
+/// What runs the `[checks]`, or `None` when none is set.
+pub(crate) fn check_runner(cfg: &Config) -> Option<Box<dyn app::CheckRunnerPort + Send>> {
+    if cfg.checks.after_edit.is_none() && cfg.checks.on_finish.is_none() {
+        return None;
+    }
+    Some(Box::new(checks::ProcessChecks::new(
+        cfg.working_dir.clone(),
+        cfg.checks.timeout_ms,
+    )))
 }
 
 /// The selected provider's `extra_body` as a JSON object, if it has one.
@@ -1082,6 +1118,15 @@ fn cmd_run(args: RunArgs) -> CliResult {
         cfg.context.compaction = false;
         cfg.context.reactive = false;
     }
+    if let Some(command) = args.after_edit {
+        cfg.checks.after_edit = (!command.trim().is_empty()).then_some(command);
+    }
+    if let Some(command) = args.check {
+        cfg.checks.on_finish = (!command.trim().is_empty()).then_some(command);
+    }
+    if let Some(n) = args.check_attempts {
+        cfg.checks.finish_attempts = n;
+    }
     let cancel = install_signal_handler();
 
     let telemetry_out: Box<dyn Write + Send> = if args.json {
@@ -1091,6 +1136,9 @@ fn cmd_run(args: RunArgs) -> CliResult {
     };
     let mut app = wire_with_format(&cfg, telemetry_out, args.json_format)?;
     app.set_cancel(cancel);
+    if let Some(runner) = check_runner(&cfg) {
+        app.set_check_runner(runner);
+    }
     if args.json {
         // JSONL is the output; a second pretty layer would corrupt it.
         app.set_emitter(Box::new(NullEmitter));
@@ -1112,6 +1160,7 @@ fn cmd_run(args: RunArgs) -> CliResult {
     req.max_tool_output_chars = cfg.max_tool_output_chars;
     req.timeout_ms = args.timeout.map(|s| s.saturating_mul(1_000));
     req.loop_guard = loop_guard(&cfg);
+    req.checks = checks(&cfg);
 
     let ctx = cfg.to_agent_context();
     match app.execute(&ctx, req) {
@@ -1166,6 +1215,9 @@ fn cmd_session(command: SessionCmd) -> CliResult {
                     timeout: None,
                     no_index: false,
                     no_compact: false,
+                    after_edit: None,
+                    check: None,
+                    check_attempts: None,
                 }),
                 None => {
                     let cancel = install_signal_handler();

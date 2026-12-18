@@ -356,7 +356,7 @@ impl ToolRegistry {
         // the same channel as an MCP server that would not start.
         let mut rtk_notes: Vec<String> = Vec::new();
         let shell = GuardedShell::with_denylist(
-            infra_shell::StdShell::new(),
+            infra_shell::StdShell::new().with_full_output(cfg.shell_full_output),
             &cfg.shell_allowed,
             &cfg.shell_denied,
         )?

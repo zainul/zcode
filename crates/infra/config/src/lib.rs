@@ -416,6 +416,9 @@ pub struct Config {
     /// Extra always-on deny patterns, added to zcode's built-in denylist.
     /// Rules here cannot be removed by widening `shell_allowed`.
     pub shell_denied: Box<[String]>,
+    /// Show a failed shell command's stdout as well as its stderr, and say
+    /// when it printed nothing. Off by default (stderr only, as before).
+    pub shell_full_output: bool,
     pub skills_dir: PathBuf,
     pub mode: AgentMode,
     /// How many times a transient provider failure (429, 5xx, timeout) is
@@ -447,6 +450,8 @@ pub struct Config {
     pub extra_body: Option<String>,
     /// `[loop_guard]`: notice an agent repeating itself. Off by default.
     pub loop_guard: LoopGuardConfig,
+    /// `[checks]`: commands that check the agent's work. Off by default.
+    pub checks: ChecksConfig,
 }
 
 /// `[loop_guard]`: what to do when the agent makes the same tool call and
@@ -463,6 +468,10 @@ pub struct LoopGuardConfig {
     pub warn_after: u32,
     /// At this many identical calls in a row the run stops (`0` = never).
     pub stop_after: u32,
+    /// Also count a shell-style call (one that reads or writes no file)
+    /// whose arguments are at least 90% the same as the previous call's,
+    /// whatever its result. Off by default.
+    pub near_repeats: bool,
 }
 
 impl Default for LoopGuardConfig {
@@ -471,6 +480,38 @@ impl Default for LoopGuardConfig {
             enabled: false,
             warn_after: 3,
             stop_after: 6,
+            near_repeats: false,
+        }
+    }
+}
+
+/// `[checks]`: shell commands, run in the workspace, that check the agent's
+/// work.
+///
+/// Both commands are unset by default, so a config that does not mention
+/// `[checks]` behaves exactly as before.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChecksConfig {
+    /// Run after every step in which a tool changed a file; its result is
+    /// appended to that step's last tool result.
+    pub after_edit: Option<String>,
+    /// Run when the agent ends its turn without calling a tool. On failure
+    /// its output goes back to the agent and the run continues.
+    pub on_finish: Option<String>,
+    /// How many failed `on_finish` checks are sent back before the run ends
+    /// anyway (stop cause `check_failed`).
+    pub finish_attempts: u32,
+    /// Wall-clock cap for one check command.
+    pub timeout_ms: u64,
+}
+
+impl Default for ChecksConfig {
+    fn default() -> Self {
+        Self {
+            after_edit: None,
+            on_finish: None,
+            finish_attempts: 3,
+            timeout_ms: 300_000,
         }
     }
 }
@@ -739,6 +780,7 @@ impl Default for Config {
                 .map(|s| s.to_string())
                 .collect(),
             shell_denied: Box::new([]),
+            shell_full_output: false,
             skills_dir: PathBuf::new(),
             mode: AgentMode::default(),
             max_retries: DEFAULT_MAX_RETRIES,
@@ -756,6 +798,7 @@ impl Default for Config {
             cache: CacheConfig::default(),
             extra_body: None,
             loop_guard: LoopGuardConfig::default(),
+            checks: ChecksConfig::default(),
         }
     }
 }
@@ -1140,6 +1183,8 @@ struct ConfigFile {
     #[serde(default)]
     shell_denied: Option<Vec<String>>,
     #[serde(default)]
+    shell_full_output: Option<bool>,
+    #[serde(default)]
     skills_dir: Option<String>,
     #[serde(default)]
     mode: Option<String>,
@@ -1167,6 +1212,17 @@ struct ConfigFile {
     cache: CacheSection,
     #[serde(default)]
     loop_guard: LoopGuardSection,
+    #[serde(default)]
+    checks: ChecksSection,
+}
+
+/// Serde mirror of [`ChecksConfig`]; every field optional.
+#[derive(Debug, Default, Deserialize)]
+struct ChecksSection {
+    after_edit: Option<String>,
+    on_finish: Option<String>,
+    finish_attempts: Option<u32>,
+    timeout_ms: Option<u64>,
 }
 
 /// Serde mirror of [`LoopGuardConfig`]; every field optional.
@@ -1175,6 +1231,7 @@ struct LoopGuardSection {
     enabled: Option<bool>,
     warn_after: Option<u32>,
     stop_after: Option<u32>,
+    near_repeats: Option<bool>,
 }
 
 /// Serde mirror of [`ContextConfig`]; every field optional so a layer names
@@ -1763,6 +1820,9 @@ impl Loader {
             if let Some(v) = file.shell_allowed {
                 config.shell_allowed = v.into_boxed_slice();
             }
+            if let Some(v) = file.shell_full_output {
+                config.shell_full_output = v;
+            }
             if let Some(v) = file.shell_denied {
                 // Deny rules accumulate across layers: a machine-wide ban must
                 // not be droppable by a project file.
@@ -1801,6 +1861,22 @@ impl Loader {
             }
             if let Some(v) = file.loop_guard.stop_after {
                 config.loop_guard.stop_after = v;
+            }
+            if let Some(v) = file.loop_guard.near_repeats {
+                config.loop_guard.near_repeats = v;
+            }
+            // An empty string clears a command a lower layer set.
+            if let Some(v) = file.checks.after_edit {
+                config.checks.after_edit = (!v.trim().is_empty()).then_some(v);
+            }
+            if let Some(v) = file.checks.on_finish {
+                config.checks.on_finish = (!v.trim().is_empty()).then_some(v);
+            }
+            if let Some(v) = file.checks.finish_attempts {
+                config.checks.finish_attempts = v;
+            }
+            if let Some(v) = file.checks.timeout_ms {
+                config.checks.timeout_ms = v.max(1_000);
             }
             if let Some(rates) = file.pricing {
                 // Later layers take precedence, so a project rate wins over a
@@ -2181,7 +2257,42 @@ base_url = "http://127.0.0.1:8001/v1"
             LoopGuardConfig {
                 enabled: true,
                 warn_after: 2,
-                stop_after: 0
+                stop_after: 0,
+                near_repeats: false,
+            }
+        );
+    }
+
+    #[test]
+    fn shell_full_output_and_near_repeats_are_off_unless_configured() {
+        assert!(!Config::default().shell_full_output);
+        assert!(!Config::default().loop_guard.near_repeats);
+
+        let _env = env_guard();
+        let dir = tempfile::tempdir().unwrap();
+        let toml = "shell_full_output = true\n[loop_guard]\nnear_repeats = true\n";
+        let cfg = Loader::new(&write_config(&dir, toml)).load().unwrap();
+        assert!(cfg.shell_full_output);
+        assert!(cfg.loop_guard.near_repeats);
+    }
+
+    #[test]
+    fn checks_are_off_unless_configured() {
+        assert_eq!(Config::default().checks, ChecksConfig::default());
+        assert!(Config::default().checks.after_edit.is_none());
+        assert!(Config::default().checks.on_finish.is_none());
+
+        let _env = env_guard();
+        let dir = tempfile::tempdir().unwrap();
+        let toml = "[checks]\nafter_edit = \"go vet ./...\"\non_finish = \"make check\"\nfinish_attempts = 2\n";
+        let cfg = Loader::new(&write_config(&dir, toml)).load().unwrap();
+        assert_eq!(
+            cfg.checks,
+            ChecksConfig {
+                after_edit: Some("go vet ./...".into()),
+                on_finish: Some("make check".into()),
+                finish_attempts: 2,
+                timeout_ms: 300_000,
             }
         );
     }
