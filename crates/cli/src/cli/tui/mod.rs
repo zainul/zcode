@@ -1261,6 +1261,7 @@ fn engine_thread(
                 req.max_turns = cfg.max_turns;
                 req.max_tokens = cfg.max_tokens;
                 req.max_tool_output_chars = cfg.max_tool_output_chars;
+                req.loop_guard = crate::cli::loop_guard(&cfg);
 
                 let outcome = app.execute(&ctx, req);
                 // A cancelled turn must not poison the next one.

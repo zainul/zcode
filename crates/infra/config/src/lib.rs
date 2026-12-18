@@ -361,6 +361,10 @@ pub struct ProviderSettings {
     pub model: Option<String>,
     pub api_key_env: Option<String>,
     pub base_url: Option<String>,
+    /// `extra_body` of a profile, as JSON object text: fields merged into
+    /// every request to that provider (OpenAI-shaped providers only). Kept as
+    /// text so the settings stay comparable; `None` adds nothing.
+    pub extra_body: Option<String>,
 }
 
 /// One entry of the `providers` array: a named endpoint the user can select.
@@ -437,6 +441,38 @@ pub struct Config {
     pub edit: EditConfig,
     pub lsp_tuning: LspTuning,
     pub cache: CacheConfig,
+    /// The selected provider's `extra_body` (JSON object text), merged into
+    /// every request body by OpenAI-shaped clients. `None` unless the
+    /// selected profile states one.
+    pub extra_body: Option<String>,
+    /// `[loop_guard]`: notice an agent repeating itself. Off by default.
+    pub loop_guard: LoopGuardConfig,
+}
+
+/// `[loop_guard]`: what to do when the agent makes the same tool call and
+/// gets the same result several times in a row.
+///
+/// Off by default, so a config that does not mention it behaves exactly as
+/// before. Calls and results are compared with every run of digits treated as
+/// equal, so a loop that only bumps a counter or a timing is still one loop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LoopGuardConfig {
+    pub enabled: bool,
+    /// From this many identical calls in a row, the tool result carries a
+    /// note telling the model that repeating it will not change anything.
+    pub warn_after: u32,
+    /// At this many identical calls in a row the run stops (`0` = never).
+    pub stop_after: u32,
+}
+
+impl Default for LoopGuardConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            warn_after: 3,
+            stop_after: 6,
+        }
+    }
 }
 
 /// How zcode uses [rtk](https://github.com/rtk-ai/rtk), if at all.
@@ -718,6 +754,8 @@ impl Default for Config {
             edit: EditConfig::default(),
             lsp_tuning: LspTuning::default(),
             cache: CacheConfig::default(),
+            extra_body: None,
+            loop_guard: LoopGuardConfig::default(),
         }
     }
 }
@@ -779,6 +817,7 @@ impl Config {
                 model: None,
                 api_key_env: None,
                 base_url: None,
+                extra_body: None,
             }
         } else {
             &self.top_level
@@ -799,6 +838,9 @@ impl Config {
         .unwrap_or_else(|| profile.kind.default_api_key_env().to_string());
         self.model = pick(profile.settings.model.as_ref(), fallback.model.as_ref())
             .unwrap_or_else(|| profile.kind.default_model().to_string());
+        // Request-shaping belongs to the endpoint it was written for, so it
+        // never falls back to another profile or the top level.
+        self.extra_body = profile.settings.extra_body.clone();
         Ok(())
     }
 
@@ -1123,6 +1165,16 @@ struct ConfigFile {
     edit: EditSection,
     #[serde(default)]
     cache: CacheSection,
+    #[serde(default)]
+    loop_guard: LoopGuardSection,
+}
+
+/// Serde mirror of [`LoopGuardConfig`]; every field optional.
+#[derive(Debug, Default, Deserialize)]
+struct LoopGuardSection {
+    enabled: Option<bool>,
+    warn_after: Option<u32>,
+    stop_after: Option<u32>,
 }
 
 /// Serde mirror of [`ContextConfig`]; every field optional so a layer names
@@ -1211,6 +1263,9 @@ struct ProviderFile {
     api_key_env: Option<String>,
     #[serde(default)]
     base_url: Option<String>,
+    /// Fields merged into every request body sent to this provider.
+    #[serde(default)]
+    extra_body: Option<serde_json::Map<String, serde_json::Value>>,
 }
 
 impl ProviderFile {
@@ -1241,6 +1296,9 @@ impl ProviderFile {
                 model: self.model,
                 api_key_env: self.api_key_env,
                 base_url: self.base_url,
+                extra_body: self
+                    .extra_body
+                    .map(|m| serde_json::Value::Object(m).to_string()),
             },
         })
     }
@@ -1735,6 +1793,15 @@ impl Loader {
             if let Some(v) = file.rtk.path {
                 config.rtk.path = Some(v);
             }
+            if let Some(v) = file.loop_guard.enabled {
+                config.loop_guard.enabled = v;
+            }
+            if let Some(v) = file.loop_guard.warn_after {
+                config.loop_guard.warn_after = v.max(1);
+            }
+            if let Some(v) = file.loop_guard.stop_after {
+                config.loop_guard.stop_after = v;
+            }
             if let Some(rates) = file.pricing {
                 // Later layers take precedence, so a project rate wins over a
                 // machine-wide one: prepend rather than append.
@@ -2069,6 +2136,54 @@ name = "anthropic"
         );
         // Ollama needs no key, and the profile names none, so the kind decides.
         assert_eq!(cfg.api_key_env, "ZCODE_OLLAMA_API_KEY");
+    }
+
+    #[test]
+    fn extra_body_travels_with_its_profile_only() {
+        let _env = env_guard();
+        let dir = tempfile::tempdir().unwrap();
+        let toml = r#"
+provider = "local"
+
+[[providers]]
+name = "local"
+kind = "lmstudio"
+model = "m"
+base_url = "http://127.0.0.1:8000/v1"
+extra_body = { temperature = 0.6, top_k = 20 }
+
+[[providers]]
+name = "plain"
+kind = "lmstudio"
+base_url = "http://127.0.0.1:8001/v1"
+"#;
+        let mut cfg = Loader::new(&write_config(&dir, toml)).load().unwrap();
+        let body: serde_json::Value =
+            serde_json::from_str(cfg.extra_body.as_deref().unwrap()).unwrap();
+        assert_eq!(body["temperature"], serde_json::json!(0.6));
+        assert_eq!(body["top_k"], serde_json::json!(20));
+
+        cfg.select_provider("plain").unwrap();
+        assert_eq!(cfg.extra_body, None, "never inherited by another profile");
+    }
+
+    #[test]
+    fn loop_guard_is_off_unless_configured() {
+        assert_eq!(Config::default().loop_guard, LoopGuardConfig::default());
+        assert!(!Config::default().loop_guard.enabled);
+
+        let _env = env_guard();
+        let dir = tempfile::tempdir().unwrap();
+        let toml = "[loop_guard]\nenabled = true\nwarn_after = 2\nstop_after = 0\n";
+        let cfg = Loader::new(&write_config(&dir, toml)).load().unwrap();
+        assert_eq!(
+            cfg.loop_guard,
+            LoopGuardConfig {
+                enabled: true,
+                warn_after: 2,
+                stop_after: 0
+            }
+        );
     }
 
     #[test]

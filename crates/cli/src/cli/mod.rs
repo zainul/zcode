@@ -443,6 +443,30 @@ fn cache_markers(cfg: &Config) -> CacheMarkers {
     }
 }
 
+/// The `[loop_guard]` the agent loop should apply, or `None` when it is off.
+pub(crate) fn loop_guard(cfg: &Config) -> Option<app::LoopGuard> {
+    cfg.loop_guard.enabled.then_some(app::LoopGuard {
+        warn_after: cfg.loop_guard.warn_after,
+        stop_after: cfg.loop_guard.stop_after,
+    })
+}
+
+/// The selected provider's `extra_body` as a JSON object, if it has one.
+fn extra_body(
+    cfg: &Config,
+) -> Result<Option<serde_json::Map<String, serde_json::Value>>, AppError> {
+    let Some(text) = cfg.extra_body.as_deref() else {
+        return Ok(None);
+    };
+    match serde_json::from_str::<serde_json::Value>(text) {
+        Ok(serde_json::Value::Object(map)) => Ok(Some(map)),
+        _ => Err(AppError::Config(format!(
+            "provider `{}`: `extra_body` must be an object",
+            cfg.provider_name
+        ))),
+    }
+}
+
 pub(crate) fn build_llm(cfg: &Config) -> Result<Box<dyn domain::LlmPort + Send>, AppError> {
     build_llm_on(cfg, Surface::Headless)
 }
@@ -505,6 +529,9 @@ fn build_provider_llm(
     // must be clamped the same way regardless of which OpenAI-shaped
     // provider is actually issuing the request.
     let (window_table, window_cache_path) = resolve_context_window(cfg);
+    // Only the OpenAI-shaped clients merge it; the others speak a different
+    // body and ignore it.
+    let extra = extra_body(cfg)?;
     let llm: Box<dyn domain::LlmPort + Send> = match cfg.provider {
         Provider::Openai => {
             let mut client = OpenAiLlm::with_timeout(
@@ -517,6 +544,7 @@ fn build_provider_llm(
             client.set_context_window(window_table.clone(), Some(window_cache_path.clone()));
             client.set_cache_layout(layout);
             client.set_cache_markers(markers);
+            client.set_extra_body(extra.clone());
             Box::new(client)
         }
         // These three have their own hosts, but `base_url` is documented as an
@@ -552,6 +580,7 @@ fn build_provider_llm(
             client.set_context_window(window_table.clone(), Some(window_cache_path.clone()));
             client.set_cache_layout(layout);
             client.set_cache_markers(markers);
+            client.set_extra_body(extra.clone());
             Box::new(client)
         }
         Provider::Deepseek => {
@@ -565,6 +594,7 @@ fn build_provider_llm(
             client.set_context_window(window_table.clone(), Some(window_cache_path.clone()));
             client.set_cache_layout(layout);
             client.set_cache_markers(markers);
+            client.set_extra_body(extra.clone());
             Box::new(client)
         }
         Provider::Ollama => {
@@ -585,6 +615,7 @@ fn build_provider_llm(
             client.set_context_window(window_table.clone(), Some(window_cache_path.clone()));
             client.set_cache_layout(layout);
             client.set_cache_markers(markers);
+            client.set_extra_body(extra.clone());
             Box::new(client)
         }
     };
@@ -1080,6 +1111,7 @@ fn cmd_run(args: RunArgs) -> CliResult {
     req.max_tokens = cfg.max_tokens;
     req.max_tool_output_chars = cfg.max_tool_output_chars;
     req.timeout_ms = args.timeout.map(|s| s.saturating_mul(1_000));
+    req.loop_guard = loop_guard(&cfg);
 
     let ctx = cfg.to_agent_context();
     match app.execute(&ctx, req) {

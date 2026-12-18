@@ -54,6 +54,77 @@ pub struct ExecutionRequest {
     pub temperature: f32,
     /// Wall-clock cap for the whole loop (FR-IFACE-05).
     pub timeout_ms: Option<u64>,
+    /// Notice a run that keeps making the same call (see [`LoopGuard`]).
+    /// `None`, the default, leaves the loop exactly as it was.
+    pub loop_guard: Option<LoopGuard>,
+}
+
+/// What to do when the model makes the same tool call and gets the same
+/// result several times in a row (config `[loop_guard]`).
+///
+/// Calls and results are compared with every run of digits folded together,
+/// so a loop that only bumps a counter, a line number or a timing is still
+/// recognised as one loop.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LoopGuard {
+    /// From this many identical calls in a row, the tool result carries a
+    /// note that repeating the call will not change anything.
+    pub warn_after: u32,
+    /// At this many identical calls in a row the run stops, with stop cause
+    /// `loop_guard` (`0` = never stop).
+    pub stop_after: u32,
+}
+
+/// Counts how many times in a row the same call returned the same result.
+#[derive(Default)]
+struct RepeatTracker {
+    last: Option<(String, String)>,
+    run: u32,
+}
+
+impl RepeatTracker {
+    /// Record one call and its result; returns the length of the current run.
+    fn observe(&mut self, call: &str, result: &str) -> u32 {
+        let signature = (fold_digits(call), fold_digits(result));
+        if self.last.as_ref() == Some(&signature) {
+            self.run = self.run.saturating_add(1);
+        } else {
+            self.last = Some(signature);
+            self.run = 1;
+        }
+        self.run
+    }
+}
+
+/// `text` with every run of ASCII digits replaced by a single `#`.
+fn fold_digits(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut in_digits = false;
+    for c in text.chars() {
+        if c.is_ascii_digit() {
+            if !in_digits {
+                out.push('#');
+            }
+            in_digits = true;
+        } else {
+            out.push(c);
+            in_digits = false;
+        }
+    }
+    out
+}
+
+/// The note appended to a repeated tool result.
+fn loop_guard_note(run: u32, stopping: bool) -> String {
+    let mut note = format!(
+        "\n\n[zcode loop guard] This same call has now returned the same result {run} times \
+         in a row. Running it again will not change the result: change the code or the \
+         input first, or take a different approach."
+    );
+    if stopping {
+        note.push_str(" The run stops here so it can be restarted with a fresh approach.");
+    }
+    note
 }
 
 impl ExecutionRequest {
@@ -69,6 +140,7 @@ impl ExecutionRequest {
             max_tool_output_chars: 16_000,
             temperature: 0.0,
             timeout_ms: None,
+            loop_guard: None,
         }
     }
 }
@@ -995,6 +1067,7 @@ impl AgentLoop for App {
         // Images ride along with the first turn only; re-sending them every
         // turn would re-bill the vision tokens (FR-MODEL-08).
         let mut pending_images = req.images.clone();
+        let mut repeats = RepeatTracker::default();
 
         loop {
             if self.cancel.triggered() {
@@ -1324,6 +1397,7 @@ impl AgentLoop for App {
                 break;
             }
 
+            let mut loop_guard_stop = false;
             for call in &tool_calls {
                 // FR-MODE-01: refuse tools the mode does not grant. The check
                 // is by canonical name, so no alias slips past, and it uses
@@ -1415,6 +1489,35 @@ impl AgentLoop for App {
                 };
                 let (payload, was_truncated) =
                     shape_tool_output(payload, budget, spill_path.as_deref());
+                let payload = match req.loop_guard {
+                    None => payload,
+                    Some(guard) => {
+                        let run = repeats
+                            .observe(&format!("{}\u{0}{}", call.name, call.arguments), &payload);
+                        let stopping = guard.stop_after > 0 && run >= guard.stop_after;
+                        if run >= guard.warn_after.max(1) || stopping {
+                            loop_guard_stop |= stopping;
+                            self.emitter.emit(UiEvent::Notice(format!(
+                                "loop guard: `{}` returned the same result {run} times in a row{}",
+                                call.name,
+                                if stopping { "; stopping the run" } else { "" }
+                            )));
+                            self.emit_telemetry(
+                                "loop_guard",
+                                &session,
+                                steps,
+                                vec![
+                                    ("tool".into(), ExtraField::Text(call.name.clone())),
+                                    ("repeats".into(), ExtraField::Number(f64::from(run))),
+                                    ("stopping".into(), ExtraField::Bool(stopping)),
+                                ],
+                            );
+                            format!("{payload}{}", loop_guard_note(run, stopping))
+                        } else {
+                            payload
+                        }
+                    }
+                };
                 let payload_tokens = domain::estimate_tokens(&payload);
                 let category = domain::tool_category_for_call(&call.name, &call.arguments);
 
@@ -1469,6 +1572,15 @@ impl AgentLoop for App {
 
             // FR-SESSION-06: a crash after this point resumes from here.
             self.checkpoint(&mut session, &mut history, steps)?;
+
+            // Every call of the step has its result by now, so the transcript
+            // stays well formed for a resume.
+            if loop_guard_stop {
+                truncated = true;
+                stop_cause = Some("loop_guard");
+                finish_reason = LlmFinishReason::Length;
+                break;
+            }
         }
 
         if truncated && final_text.is_empty() {
@@ -1973,6 +2085,62 @@ mod tests {
             last_extra_text(&h.telemetry, "finish", "stop_cause").as_deref(),
             Some("turn_cap")
         );
+    }
+
+    #[test]
+    fn loop_guard_warns_then_stops_a_repeating_run() {
+        let turns = (0..10)
+            .map(|i| tool_use_turn(&format!("c{i}"), "read", "{}"))
+            .collect();
+        let mut h = harness(turns, "content");
+        let mut req = ExecutionRequest::new("loop");
+        req.max_turns = 10;
+        req.loop_guard = Some(LoopGuard {
+            warn_after: 2,
+            stop_after: 3,
+        });
+
+        let result = h.app.execute(&ctx(), req).unwrap();
+        assert_eq!(result.steps, 3);
+        assert!(result.truncated);
+        assert_eq!(
+            last_extra_text(&h.telemetry, "finish", "stop_cause").as_deref(),
+            Some("loop_guard")
+        );
+        let output = last_extra_text(&h.telemetry, "tool_result", "output").unwrap();
+        assert!(output.starts_with("content"), "{output}");
+        assert!(output.contains("[zcode loop guard]"), "{output}");
+    }
+
+    #[test]
+    fn without_a_loop_guard_a_repeating_run_is_untouched() {
+        let turns = (0..10)
+            .map(|i| tool_use_turn(&format!("c{i}"), "read", "{}"))
+            .collect();
+        let mut h = harness(turns, "content");
+        let mut req = ExecutionRequest::new("loop");
+        req.max_turns = 4;
+
+        let result = h.app.execute(&ctx(), req).unwrap();
+        assert_eq!(result.steps, 4);
+        assert_eq!(
+            last_extra_text(&h.telemetry, "finish", "stop_cause").as_deref(),
+            Some("turn_cap")
+        );
+        assert_eq!(
+            last_extra_text(&h.telemetry, "tool_result", "output").as_deref(),
+            Some("content")
+        );
+    }
+
+    #[test]
+    fn repeat_tracker_folds_digits_and_resets_on_change() {
+        let mut t = RepeatTracker::default();
+        assert_eq!(t.observe("run reached15", "reached15 ok 0.17s"), 1);
+        assert_eq!(t.observe("run reached16", "reached16 ok 0.18s"), 2);
+        assert_eq!(t.observe("edit file", "ok"), 1);
+        assert_eq!(t.observe("run reached17", "reached17 ok 0.2s"), 1);
+        assert_eq!(fold_digits("a12b3.45"), "a#b#.#");
     }
 
     #[test]

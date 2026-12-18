@@ -786,6 +786,10 @@ pub struct OpenAiShapeLlm {
     /// one anywhere; the correction still happens and still holds for the
     /// rest of this process either way.
     window_cache_path: Option<PathBuf>,
+    /// Provider-specific body fields merged into every request (config
+    /// `providers[].extra_body`), e.g. sampling parameters a local server
+    /// should use. `None` sends exactly the payload zcode builds, as before.
+    extra_body: Option<serde_json::Map<String, serde_json::Value>>,
 }
 
 impl OpenAiShapeLlm {
@@ -808,6 +812,7 @@ impl OpenAiShapeLlm {
             ttl_downgraded: Arc::new(AtomicBool::new(false)),
             window_table: Arc::new(Mutex::new(WindowTable::builtin())),
             window_cache_path: None,
+            extra_body: None,
         }
     }
 
@@ -832,6 +837,11 @@ impl OpenAiShapeLlm {
     /// TTLs for the markers, when sent (FR-CACHE-07).
     pub fn set_cache_layout(&mut self, layout: CacheLayout) {
         self.cache_layout = layout;
+    }
+
+    /// Fields merged into every request body (see [`merge_extra_body`]).
+    pub fn set_extra_body(&mut self, extra: Option<serde_json::Map<String, serde_json::Value>>) {
+        self.extra_body = extra.filter(|m| !m.is_empty());
     }
 
     fn markers_on(&self) -> bool {
@@ -883,7 +893,8 @@ impl OpenAiShapeLlm {
     }
 
     fn open_stream(&self, req: &LlmRequest) -> Result<RetriedResponse, BoxError> {
-        let base_payload = build_openai_request(req, &self.model, &self.cache_options());
+        let mut base_payload = build_openai_request(req, &self.model, &self.cache_options());
+        merge_extra_body(&mut base_payload, self.extra_body.as_ref());
         let estimated_prompt_tokens = estimate_prompt_tokens(req);
         let (retried, _learned) = send_chat_with_correction(
             self.provider,
@@ -910,7 +921,8 @@ impl OpenAiShapeLlm {
         &self,
         req: &LlmRequest,
     ) -> Box<dyn Iterator<Item = Result<LlmEvent, BoxError>> + Send> {
-        let base_payload = build_openai_request(req, &self.model, &self.cache_options());
+        let mut base_payload = build_openai_request(req, &self.model, &self.cache_options());
+        merge_extra_body(&mut base_payload, self.extra_body.as_ref());
         let estimated_prompt_tokens = estimate_prompt_tokens(req);
         let client = self.client.clone();
         let endpoint = self.endpoint.clone();
@@ -1153,6 +1165,39 @@ fn estimate_prompt_tokens(req: &LlmRequest) -> u64 {
 /// A payload with `max_tokens` overridden — cloned rather than rebuilt so a
 /// stream reconnect or a context-length correction never re-derives the
 /// message/tool JSON, only the one field that changed.
+/// Body fields zcode owns: an `extra_body` entry naming one of them is
+/// ignored, because replacing the transcript, the tool list or the streaming
+/// switch would break the request rather than tune it. `max_tokens` is set per
+/// step from the context window and stays zcode's too.
+const RESERVED_BODY_FIELDS: [&str; 7] = [
+    "model",
+    "messages",
+    "stream",
+    "stream_options",
+    "tools",
+    "tool_choice",
+    "max_tokens",
+];
+
+/// Merge configured `extra_body` fields into an OpenAI-shaped payload.
+///
+/// Top-level keys only, and a configured value wins over zcode's own (this is
+/// how `temperature` is overridden), except for [`RESERVED_BODY_FIELDS`].
+/// `None` leaves the payload untouched.
+fn merge_extra_body(
+    payload: &mut serde_json::Value,
+    extra: Option<&serde_json::Map<String, serde_json::Value>>,
+) {
+    let (Some(extra), Some(body)) = (extra, payload.as_object_mut()) else {
+        return;
+    };
+    for (key, value) in extra {
+        if !RESERVED_BODY_FIELDS.contains(&key.as_str()) {
+            body.insert(key.clone(), value.clone());
+        }
+    }
+}
+
 fn with_max_tokens(payload: &serde_json::Value, max_tokens: u64) -> serde_json::Value {
     let mut payload = payload.clone();
     payload["max_tokens"] = serde_json::json!(max_tokens);
@@ -1201,6 +1246,14 @@ macro_rules! openai_shaped_port {
             /// TTLs for the markers, when sent (FR-CACHE-07).
             pub fn set_cache_layout(&mut self, layout: CacheLayout) {
                 self.0.set_cache_layout(layout);
+            }
+
+            /// Fields merged into every request body (`providers[].extra_body`).
+            pub fn set_extra_body(
+                &mut self,
+                extra: Option<serde_json::Map<String, serde_json::Value>>,
+            ) {
+                self.0.set_extra_body(extra);
             }
         }
         impl domain::LlmPort for $ty {
@@ -3694,6 +3747,36 @@ data: {\"type\":\"message_stop\"}
     }
 
     // ---- context-window learning ---------------------------------------------
+
+    #[test]
+    fn merge_extra_body_overrides_and_adds_fields() {
+        let mut payload = build_openai_request(&req(), "m", &OpenAiCacheOptions::default());
+        let extra =
+            serde_json::json!({ "temperature": 0.6, "top_k": 20, "reasoning_effort": "low" });
+        merge_extra_body(&mut payload, extra.as_object());
+        assert_eq!(payload["temperature"], serde_json::json!(0.6));
+        assert_eq!(payload["top_k"], serde_json::json!(20));
+        assert_eq!(payload["reasoning_effort"], serde_json::json!("low"));
+    }
+
+    #[test]
+    fn merge_extra_body_never_replaces_reserved_fields() {
+        let mut payload = build_openai_request(&req(), "m", &OpenAiCacheOptions::default());
+        let before = payload.clone();
+        let extra = serde_json::json!({
+            "model": "x", "messages": [], "stream": false, "max_tokens": 1, "tools": []
+        });
+        merge_extra_body(&mut payload, extra.as_object());
+        assert_eq!(payload, before);
+    }
+
+    #[test]
+    fn merge_extra_body_none_leaves_payload_unchanged() {
+        let mut payload = build_openai_request(&req(), "m", &OpenAiCacheOptions::default());
+        let before = payload.clone();
+        merge_extra_body(&mut payload, None);
+        assert_eq!(payload, before);
+    }
 
     #[test]
     fn with_max_tokens_overrides_only_that_one_field() {
