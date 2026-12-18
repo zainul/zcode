@@ -54,6 +54,203 @@ pub struct ExecutionRequest {
     pub temperature: f32,
     /// Wall-clock cap for the whole loop (FR-IFACE-05).
     pub timeout_ms: Option<u64>,
+    /// Notice a run that keeps making the same call (see [`LoopGuard`]).
+    /// `None`, the default, leaves the loop exactly as it was.
+    pub loop_guard: Option<LoopGuard>,
+    /// Commands that check the model's work (see [`Checks`]). The default
+    /// sets none, which leaves the loop exactly as it was.
+    pub checks: Checks,
+}
+
+/// What to do when the model makes the same tool call and gets the same
+/// result several times in a row (config `[loop_guard]`).
+///
+/// Calls and results are compared with every run of digits folded together,
+/// so a loop that only bumps a counter, a line number or a timing is still
+/// recognised as one loop.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LoopGuard {
+    /// From this many identical calls in a row, the tool result carries a
+    /// note that repeating the call will not change anything.
+    pub warn_after: u32,
+    /// At this many identical calls in a row the run stops, with stop cause
+    /// `loop_guard` (`0` = never stop).
+    pub stop_after: u32,
+    /// Also count a call that reads or writes no file (a shell command, say)
+    /// whose arguments are at least 90% the same as the previous call's,
+    /// whatever its result: a loop that tweaks one word of the same command
+    /// each time is still one loop.
+    pub near_repeats: bool,
+}
+
+/// Counts how many times in a row the same call returned the same result.
+#[derive(Default)]
+struct RepeatTracker {
+    last: Option<(String, String)>,
+    run: u32,
+    /// The current run includes a near repeat, not only exact ones.
+    near: bool,
+}
+
+impl RepeatTracker {
+    /// Record one call and its result; returns the length of the current run.
+    #[cfg(test)]
+    fn observe(&mut self, call: &str, result: &str) -> u32 {
+        self.observe_near(call, result, false).0
+    }
+
+    /// Like `observe`, and when `near` is set a call nearly the same as the
+    /// previous one (see [`similar_calls`]) also continues the run, whatever
+    /// its result. Returns the run length and whether it holds a near repeat.
+    fn observe_near(&mut self, call: &str, result: &str, near: bool) -> (u32, bool) {
+        let signature = (fold_digits(call), fold_digits(result));
+        let (exact, close) = match &self.last {
+            Some(prev) => (
+                *prev == signature,
+                near && similar_calls(&prev.0, &signature.0),
+            ),
+            None => (false, false),
+        };
+        if exact || close {
+            self.run = self.run.saturating_add(1);
+            self.near |= !exact;
+        } else {
+            self.run = 1;
+            self.near = false;
+        }
+        self.last = Some(signature);
+        (self.run, self.near)
+    }
+}
+
+/// Whether two `name\0arguments` calls are the same tool with arguments at
+/// least 90% alike: their common prefix and suffix cover nine tenths of the
+/// longer one.
+fn similar_calls(a: &str, b: &str) -> bool {
+    let (tool_a, args_a) = a.split_once('\u{0}').unwrap_or(("", a));
+    let (tool_b, args_b) = b.split_once('\u{0}').unwrap_or(("", b));
+    if tool_a != tool_b {
+        return false;
+    }
+    let (x, y) = (args_a.as_bytes(), args_b.as_bytes());
+    let longest = x.len().max(y.len());
+    if longest == 0 {
+        return true;
+    }
+    let prefix = x.iter().zip(y).take_while(|(p, q)| p == q).count();
+    let room = x.len().min(y.len()) - prefix;
+    let suffix = x
+        .iter()
+        .rev()
+        .zip(y.iter().rev())
+        .take(room)
+        .take_while(|(p, q)| p == q)
+        .count();
+    (prefix + suffix) * 10 >= longest * 9
+}
+
+/// `text` with every run of ASCII digits replaced by a single `#`.
+fn fold_digits(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut in_digits = false;
+    for c in text.chars() {
+        if c.is_ascii_digit() {
+            if !in_digits {
+                out.push('#');
+            }
+            in_digits = true;
+        } else {
+            out.push(c);
+            in_digits = false;
+        }
+    }
+    out
+}
+
+/// The note appended to a repeated tool result.
+fn loop_guard_note(run: u32, stopping: bool) -> String {
+    let mut note = format!(
+        "\n\n[zcode loop guard] This same call has now returned the same result {run} times \
+         in a row. Running it again will not change the result: change the code or the \
+         input first, or take a different approach."
+    );
+    if stopping {
+        note.push_str(" The run stops here so it can be restarted with a fresh approach.");
+    }
+    note
+}
+
+/// The note appended when the run holds nearly identical calls.
+fn near_repeat_note(run: u32, stopping: bool) -> String {
+    let mut note = format!(
+        "\n\n[zcode loop guard] This is call {run} in a row that is the same as, or nearly the \
+         same as, the one before it, with no file changed in between. Another variation of it \
+         will not tell you anything new: change the code first, or take a different approach."
+    );
+    if stopping {
+        note.push_str(" The run stops here so it can be restarted with a fresh approach.");
+    }
+    note
+}
+
+/// Shell commands the user set to check the model's work (config
+/// `[checks]`, `zcode run --after-edit/--check`). They run only when the app
+/// has a [`CheckRunnerPort`]; with neither command set the loop is exactly
+/// as it was.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Checks {
+    /// Run after every step in which a tool changed a file. Its result is
+    /// appended to that step's last tool result, so the model sees a broken
+    /// build without spending a turn on running one.
+    pub after_edit: Option<String>,
+    /// Run when the model ends its turn without calling a tool. A failure
+    /// goes back to the model as a user message and the loop continues, at
+    /// most `finish_attempts` times; after that the run ends with stop cause
+    /// `check_failed`.
+    pub on_finish: Option<String>,
+    pub finish_attempts: u32,
+}
+
+/// What one check command did.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CheckOutcome {
+    pub passed: bool,
+    /// What the command printed, stdout and stderr in order, ending with its
+    /// exit status when it failed.
+    pub output: String,
+}
+
+/// Runs a check command in the workspace. The interface implements it, so
+/// `app` stays free of process handling.
+pub trait CheckRunnerPort {
+    fn run(&mut self, command: &str) -> CheckOutcome;
+}
+
+/// The longest check output a note carries, in characters.
+const AFTER_EDIT_CHECK_CHARS: usize = 3_000;
+const FINISH_CHECK_CHARS: usize = 8_000;
+
+/// The note appended to the last tool result of a step that changed files.
+fn after_edit_note(command: &str, outcome: &CheckOutcome) -> String {
+    if outcome.passed {
+        return format!("\n\n[zcode after-edit check] `{command}` passed.");
+    }
+    let (output, _) = shape_tool_output(outcome.output.clone(), AFTER_EDIT_CHECK_CHARS, None);
+    format!(
+        "\n\n[zcode after-edit check] `{command}` failed:\n{}",
+        output.trim_end()
+    )
+}
+
+/// The user message that hands a failed completion check back to the model.
+fn finish_check_message(command: &str, outcome: &CheckOutcome, attempt: u32, of: u32) -> String {
+    let (output, _) = shape_tool_output(outcome.output.clone(), FINISH_CHECK_CHARS, None);
+    format!(
+        "[zcode check] You ended your turn, so zcode ran the completion check `{command}`. \
+         It failed (attempt {attempt} of {of}):\n{}\n\nFix every problem it reports, then end \
+         your turn again: zcode runs the check each time you stop.",
+        output.trim_end()
+    )
 }
 
 impl ExecutionRequest {
@@ -69,6 +266,8 @@ impl ExecutionRequest {
             max_tool_output_chars: 16_000,
             temperature: 0.0,
             timeout_ms: None,
+            loop_guard: None,
+            checks: Checks::default(),
         }
     }
 }
@@ -243,6 +442,8 @@ pub struct App {
     /// The client was replaced since the last run: the next request
     /// re-writes the provider's prompt cache (FR-CACHE-08).
     llm_switched: bool,
+    /// Runs the request's [`Checks`]; `None` runs none.
+    check_runner: Option<Box<dyn CheckRunnerPort + Send>>,
 }
 
 /// Per-tool output budgets in tokens (FR-READ-06). A tool gets the entry
@@ -334,7 +535,13 @@ impl App {
             compaction_llm: None,
             tool_budgets: ToolBudgets::default(),
             llm_switched: false,
+            check_runner: None,
         }
+    }
+
+    /// Run the request's [`Checks`] with this runner.
+    pub fn set_check_runner(&mut self, runner: Box<dyn CheckRunnerPort + Send>) {
+        self.check_runner = Some(runner);
     }
 
     /// Per-tool output budgets (`[context.tool_budgets]`, FR-READ-06).
@@ -995,6 +1202,9 @@ impl AgentLoop for App {
         // Images ride along with the first turn only; re-sending them every
         // turn would re-bill the vision tokens (FR-MODEL-08).
         let mut pending_images = req.images.clone();
+        let mut repeats = RepeatTracker::default();
+        // Completion checks that failed and went back to the model.
+        let mut finish_check_failures: u32 = 0;
 
         loop {
             if self.cancel.triggered() {
@@ -1311,6 +1521,71 @@ impl AgentLoop for App {
             history.push(assistant.clone());
 
             if !wants_tools {
+                // `[checks] on_finish`: the run ends only once the check
+                // passes, or once its failures have gone back often enough.
+                // A reply cut off by the token cap is not a claim of being
+                // done, so it is not checked.
+                let ran = match (
+                    req.checks.on_finish.as_deref(),
+                    self.check_runner.as_mut(),
+                    finish.reason == LlmFinishReason::Length,
+                ) {
+                    (Some(command), Some(runner), false) => {
+                        let check_started = std::time::Instant::now();
+                        let outcome = runner.run(command);
+                        Some((command, outcome, check_started.elapsed()))
+                    }
+                    _ => None,
+                };
+                if let Some((command, outcome, took)) = ran {
+                    let retry =
+                        !outcome.passed && finish_check_failures < req.checks.finish_attempts;
+                    self.emit_telemetry(
+                        "finish_check",
+                        &session,
+                        steps,
+                        vec![
+                            ("command".into(), ExtraField::Text(command.to_string())),
+                            ("passed".into(), ExtraField::Bool(outcome.passed)),
+                            (
+                                "duration_ms".into(),
+                                ExtraField::Number(took.as_millis() as f64),
+                            ),
+                            ("output".into(), ExtraField::Text(outcome.output.clone())),
+                        ],
+                    );
+                    if outcome.passed {
+                        self.emitter.emit(UiEvent::Notice(format!(
+                            "completion check passed: `{command}`"
+                        )));
+                    } else if retry {
+                        finish_check_failures += 1;
+                        self.emitter.emit(UiEvent::Notice(format!(
+                            "completion check failed ({finish_check_failures} of {}): `{command}`; \
+                             its output goes back to the model",
+                            req.checks.finish_attempts
+                        )));
+                        let mut note = LlmMessage::user(&finish_check_message(
+                            command,
+                            &outcome,
+                            finish_check_failures,
+                            req.checks.finish_attempts,
+                        ));
+                        note.meta.step = step_no;
+                        note.meta.tokens_est =
+                            u32::try_from(domain::estimate_tokens(&note.content))
+                                .unwrap_or(u32::MAX);
+                        history.push(note);
+                        self.checkpoint(&mut session, &mut history, steps)?;
+                        continue;
+                    } else {
+                        self.emitter.emit(UiEvent::Notice(format!(
+                            "completion check still failing after {} attempts: `{command}`",
+                            req.checks.finish_attempts
+                        )));
+                        stop_cause = Some("check_failed");
+                    }
+                }
                 // Only a turn that ends the run decides the reported reason;
                 // a tool round is never the final word.
                 finish_reason = finish.reason;
@@ -1324,6 +1599,9 @@ impl AgentLoop for App {
                 break;
             }
 
+            let mut loop_guard_stop = false;
+            // Whether a call of this step changed a file (`[checks] after_edit`).
+            let mut step_wrote = false;
             for call in &tool_calls {
                 // FR-MODE-01: refuse tools the mode does not grant. The check
                 // is by canonical name, so no alias slips past, and it uses
@@ -1415,6 +1693,46 @@ impl AgentLoop for App {
                 };
                 let (payload, was_truncated) =
                     shape_tool_output(payload, budget, spill_path.as_deref());
+                let payload = match req.loop_guard {
+                    None => payload,
+                    Some(guard) => {
+                        // A call about a file (a read, a write, a search) is
+                        // never a near repeat: reading `a.go` then `b.go` is
+                        // not a loop.
+                        let (run, near) = repeats.observe_near(
+                            &format!("{}\u{0}{}", call.name, call.arguments),
+                            &payload,
+                            guard.near_repeats && subject.is_none(),
+                        );
+                        let stopping = guard.stop_after > 0 && run >= guard.stop_after;
+                        if run >= guard.warn_after.max(1) || stopping {
+                            loop_guard_stop |= stopping;
+                            self.emitter.emit(UiEvent::Notice(format!(
+                                "loop guard: `{}` returned the same result {run} times in a row{}",
+                                call.name,
+                                if stopping { "; stopping the run" } else { "" }
+                            )));
+                            self.emit_telemetry(
+                                "loop_guard",
+                                &session,
+                                steps,
+                                vec![
+                                    ("tool".into(), ExtraField::Text(call.name.clone())),
+                                    ("repeats".into(), ExtraField::Number(f64::from(run))),
+                                    ("stopping".into(), ExtraField::Bool(stopping)),
+                                ],
+                            );
+                            let note = if near {
+                                near_repeat_note(run, stopping)
+                            } else {
+                                loop_guard_note(run, stopping)
+                            };
+                            format!("{payload}{note}")
+                        } else {
+                            payload
+                        }
+                    }
+                };
                 let payload_tokens = domain::estimate_tokens(&payload);
                 let category = domain::tool_category_for_call(&call.name, &call.arguments);
 
@@ -1453,6 +1771,13 @@ impl AgentLoop for App {
                     ],
                 );
 
+                step_wrote |= error.is_none()
+                    && matches!(
+                        subject,
+                        Some(
+                            domain::Subject::FileWrite { .. } | domain::Subject::FileWrites { .. }
+                        )
+                    );
                 let mut message = LlmMessage::tool_result_message(LlmToolResult {
                     tool_call_id: call.id.clone(),
                     content: payload,
@@ -1467,8 +1792,60 @@ impl AgentLoop for App {
                 history.push(message);
             }
 
+            // `[checks] after_edit`: one run per step that changed files, its
+            // result appended to the step's last tool result.
+            let ran = match (
+                step_wrote,
+                req.checks.after_edit.as_deref(),
+                self.check_runner.as_mut(),
+            ) {
+                (true, Some(command), Some(runner)) => {
+                    let check_started = std::time::Instant::now();
+                    let outcome = runner.run(command);
+                    Some((command, outcome, check_started.elapsed()))
+                }
+                _ => None,
+            };
+            if let Some((command, outcome, took)) = ran {
+                self.emit_telemetry(
+                    "after_edit_check",
+                    &session,
+                    steps,
+                    vec![
+                        ("command".into(), ExtraField::Text(command.to_string())),
+                        ("passed".into(), ExtraField::Bool(outcome.passed)),
+                        (
+                            "duration_ms".into(),
+                            ExtraField::Number(took.as_millis() as f64),
+                        ),
+                    ],
+                );
+                if !outcome.passed {
+                    self.emitter.emit(UiEvent::Notice(format!(
+                        "after-edit check failed: `{command}`"
+                    )));
+                }
+                if let Some(last) = history.last_mut() {
+                    if let Some(result) = last.tool_result.as_mut() {
+                        result.content.push_str(&after_edit_note(command, &outcome));
+                        last.meta.tokens_est =
+                            u32::try_from(domain::estimate_tokens(&result.content))
+                                .unwrap_or(u32::MAX);
+                    }
+                }
+            }
+
             // FR-SESSION-06: a crash after this point resumes from here.
             self.checkpoint(&mut session, &mut history, steps)?;
+
+            // Every call of the step has its result by now, so the transcript
+            // stays well formed for a resume.
+            if loop_guard_stop {
+                truncated = true;
+                stop_cause = Some("loop_guard");
+                finish_reason = LlmFinishReason::Length;
+                break;
+            }
         }
 
         if truncated && final_text.is_empty() {
@@ -1973,6 +2350,357 @@ mod tests {
             last_extra_text(&h.telemetry, "finish", "stop_cause").as_deref(),
             Some("turn_cap")
         );
+    }
+
+    #[test]
+    fn loop_guard_warns_then_stops_a_repeating_run() {
+        let turns = (0..10)
+            .map(|i| tool_use_turn(&format!("c{i}"), "read", "{}"))
+            .collect();
+        let mut h = harness(turns, "content");
+        let mut req = ExecutionRequest::new("loop");
+        req.max_turns = 10;
+        req.loop_guard = Some(LoopGuard {
+            warn_after: 2,
+            stop_after: 3,
+            near_repeats: false,
+        });
+
+        let result = h.app.execute(&ctx(), req).unwrap();
+        assert_eq!(result.steps, 3);
+        assert!(result.truncated);
+        assert_eq!(
+            last_extra_text(&h.telemetry, "finish", "stop_cause").as_deref(),
+            Some("loop_guard")
+        );
+        let output = last_extra_text(&h.telemetry, "tool_result", "output").unwrap();
+        assert!(output.starts_with("content"), "{output}");
+        assert!(output.contains("[zcode loop guard]"), "{output}");
+    }
+
+    #[test]
+    fn without_a_loop_guard_a_repeating_run_is_untouched() {
+        let turns = (0..10)
+            .map(|i| tool_use_turn(&format!("c{i}"), "read", "{}"))
+            .collect();
+        let mut h = harness(turns, "content");
+        let mut req = ExecutionRequest::new("loop");
+        req.max_turns = 4;
+
+        let result = h.app.execute(&ctx(), req).unwrap();
+        assert_eq!(result.steps, 4);
+        assert_eq!(
+            last_extra_text(&h.telemetry, "finish", "stop_cause").as_deref(),
+            Some("turn_cap")
+        );
+        assert_eq!(
+            last_extra_text(&h.telemetry, "tool_result", "output").as_deref(),
+            Some("content")
+        );
+    }
+
+    /// A check runner that plays back scripted outcomes, then passes.
+    #[derive(Clone, Default)]
+    struct ScriptedChecks {
+        outcomes: Arc<Mutex<std::collections::VecDeque<CheckOutcome>>>,
+        ran: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl ScriptedChecks {
+        fn new(outcomes: &[(bool, &str)]) -> Self {
+            let checks = Self::default();
+            checks
+                .outcomes
+                .lock()
+                .unwrap()
+                .extend(outcomes.iter().map(|(passed, output)| CheckOutcome {
+                    passed: *passed,
+                    output: (*output).to_string(),
+                }));
+            checks
+        }
+    }
+
+    impl CheckRunnerPort for ScriptedChecks {
+        fn run(&mut self, command: &str) -> CheckOutcome {
+            self.ran.lock().unwrap().push(command.to_string());
+            self.outcomes
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or(CheckOutcome {
+                    passed: true,
+                    output: String::new(),
+                })
+        }
+    }
+
+    fn stop_turn() -> Vec<LlmEvent> {
+        vec![LlmEvent::Finish(finish(LlmFinishReason::Stop))]
+    }
+
+    fn finish_check(attempts: u32) -> Checks {
+        Checks {
+            on_finish: Some("make check".into()),
+            finish_attempts: attempts,
+            ..Checks::default()
+        }
+    }
+
+    #[test]
+    fn a_failed_completion_check_goes_back_to_the_model_until_it_passes() {
+        let mut h = harness(vec![stop_turn(), stop_turn()], "content");
+        let checks = ScriptedChecks::new(&[(false, "--- FAIL: TestGolden"), (true, "")]);
+        h.app.set_check_runner(Box::new(checks.clone()));
+        let mut req = ExecutionRequest::new("build it");
+        req.checks = finish_check(3);
+
+        let result = h.app.execute(&ctx(), req).unwrap();
+        assert_eq!(result.steps, 2);
+        assert!(!result.truncated);
+        assert_eq!(
+            *checks.ran.lock().unwrap(),
+            vec!["make check", "make check"]
+        );
+        let session = h.sessions.load(&result.session_id).unwrap();
+        let note = session
+            .messages
+            .iter()
+            .find(|m| m.role == LlmRole::User && m.content.starts_with("[zcode check]"))
+            .expect("the failed check goes back as a user message");
+        assert!(
+            note.content.contains("--- FAIL: TestGolden"),
+            "{}",
+            note.content
+        );
+        assert!(note.content.contains("attempt 1 of 3"), "{}", note.content);
+        assert_eq!(last_extra_text(&h.telemetry, "finish", "stop_cause"), None);
+    }
+
+    #[test]
+    fn a_completion_check_that_keeps_failing_ends_the_run_after_its_attempts() {
+        let mut h = harness(vec![stop_turn(), stop_turn(), stop_turn()], "content");
+        let checks = ScriptedChecks::new(&[(false, "x"), (false, "x"), (false, "x")]);
+        h.app.set_check_runner(Box::new(checks.clone()));
+        let mut req = ExecutionRequest::new("build it");
+        req.checks = finish_check(2);
+
+        let result = h.app.execute(&ctx(), req).unwrap();
+        assert_eq!(result.steps, 3);
+        assert_eq!(checks.ran.lock().unwrap().len(), 3);
+        assert_eq!(
+            last_extra_text(&h.telemetry, "finish", "stop_cause").as_deref(),
+            Some("check_failed")
+        );
+    }
+
+    #[test]
+    fn a_reply_cut_off_by_the_token_cap_is_not_checked() {
+        let mut h = harness(
+            vec![vec![LlmEvent::Finish(finish(LlmFinishReason::Length))]],
+            "content",
+        );
+        let checks = ScriptedChecks::new(&[(false, "x")]);
+        h.app.set_check_runner(Box::new(checks.clone()));
+        let mut req = ExecutionRequest::new("build it");
+        req.checks = finish_check(3);
+
+        h.app.execute(&ctx(), req).unwrap();
+        assert!(checks.ran.lock().unwrap().is_empty());
+        assert_eq!(
+            last_extra_text(&h.telemetry, "finish", "stop_cause").as_deref(),
+            Some("token_cap")
+        );
+    }
+
+    #[test]
+    fn an_after_edit_check_result_is_appended_to_a_step_that_changed_a_file() {
+        let sessions = FakeSessions::default();
+        let telemetry = FakeTelemetry::default();
+        let mut app = App::new(
+            Box::new(FakeLlm::new(vec![
+                tool_use_turn("c1", "write", r#"{"path":"a.go","content":"x"}"#),
+                stop_turn(),
+            ])),
+            Box::new(FakeTools {
+                calls: RecordedCalls::default(),
+                response: "wrote a.go".into(),
+                subject: Some(domain::Subject::FileWrite {
+                    path: "a.go".into(),
+                }),
+            }),
+            Box::new(sessions.clone()),
+            Box::new(telemetry.clone()),
+            Box::new(NullLogger),
+        );
+        let checks = ScriptedChecks::new(&[(false, "a.go:3:2: undefined: x")]);
+        app.set_check_runner(Box::new(checks.clone()));
+        let mut req = ExecutionRequest::new("go");
+        req.checks.after_edit = Some("go vet ./...".into());
+
+        let result = app.execute(&ctx(), req).unwrap();
+        assert_eq!(*checks.ran.lock().unwrap(), vec!["go vet ./..."]);
+        let session = sessions.load(&result.session_id).unwrap();
+        let tool_msg = session
+            .messages
+            .iter()
+            .find(|m| m.role == LlmRole::Tool)
+            .unwrap();
+        let content = &tool_msg.tool_result.as_ref().unwrap().content;
+        assert!(content.starts_with("wrote a.go"), "{content}");
+        assert!(
+            content.contains(
+                "[zcode after-edit check] `go vet ./...` failed:\na.go:3:2: undefined: x"
+            ),
+            "{content}"
+        );
+        assert!(kinds(&telemetry).contains(&"after_edit_check".to_string()));
+    }
+
+    #[test]
+    fn checks_do_nothing_when_no_file_changed_or_no_runner_is_set() {
+        // A read changes nothing: the after-edit check must not run.
+        let mut h = harness(
+            vec![
+                tool_use_turn("c1", "read", r#"{"path":"a.go"}"#),
+                stop_turn(),
+            ],
+            "content",
+        );
+        let checks = ScriptedChecks::new(&[(false, "x")]);
+        h.app.set_check_runner(Box::new(checks.clone()));
+        let mut req = ExecutionRequest::new("go");
+        req.checks.after_edit = Some("go vet ./...".into());
+        h.app.execute(&ctx(), req).unwrap();
+        assert!(checks.ran.lock().unwrap().is_empty());
+        assert_eq!(
+            last_extra_text(&h.telemetry, "tool_result", "output").as_deref(),
+            Some("content")
+        );
+
+        // Commands set but no runner attached: the run is the plain one.
+        let mut h = harness(vec![stop_turn()], "content");
+        let mut req = ExecutionRequest::new("go");
+        req.checks = finish_check(3);
+        let result = h.app.execute(&ctx(), req).unwrap();
+        assert_eq!(result.steps, 1);
+        assert!(!kinds(&h.telemetry).contains(&"finish_check".to_string()));
+    }
+
+    #[test]
+    fn near_repeats_stop_a_run_that_tweaks_the_same_command() {
+        let turns = (0..10)
+            .map(|i| {
+                let letter = char::from(b'a' + i as u8);
+                tool_use_turn(
+                    &format!("c{i}"),
+                    "shell",
+                    &format!(
+                        r#"{{"command":"awk 'NR>=29' testdata/bad/maintainability.go | grep -c {letter}x"}}"#
+                    ),
+                )
+            })
+            .collect();
+        // Results differ too: only the near-repeat rule can see this loop.
+        let mut h = harness(turns, "content");
+        let mut req = ExecutionRequest::new("loop");
+        req.max_turns = 10;
+        req.loop_guard = Some(LoopGuard {
+            warn_after: 2,
+            stop_after: 4,
+            near_repeats: true,
+        });
+
+        let result = h.app.execute(&ctx(), req).unwrap();
+        assert_eq!(result.steps, 4);
+        assert_eq!(
+            last_extra_text(&h.telemetry, "finish", "stop_cause").as_deref(),
+            Some("loop_guard")
+        );
+        let output = last_extra_text(&h.telemetry, "tool_result", "output").unwrap();
+        assert!(output.contains("nearly the same"), "{output}");
+    }
+
+    #[test]
+    fn near_repeats_ignore_calls_about_files_and_are_off_by_default() {
+        let tweaked = || {
+            (0..6)
+                .map(|i| {
+                    tool_use_turn(
+                        &format!("c{i}"),
+                        "shell",
+                        &format!(
+                            r#"{{"command":"grep -c pattern{} internal/rules/rules.go"}}"#,
+                            char::from(b'a' + i as u8)
+                        ),
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        // Off by default: the tweaked commands are distinct calls.
+        let mut h = harness(tweaked(), "content");
+        let mut req = ExecutionRequest::new("loop");
+        req.max_turns = 6;
+        req.loop_guard = Some(LoopGuard {
+            warn_after: 2,
+            stop_after: 4,
+            near_repeats: false,
+        });
+        let result = h.app.execute(&ctx(), req).unwrap();
+        assert_eq!(result.steps, 6);
+
+        // A call with a file subject is never a near repeat.
+        let mut app = App::new(
+            Box::new(FakeLlm::new(tweaked())),
+            Box::new(FakeTools {
+                calls: RecordedCalls::default(),
+                response: "line".into(),
+                subject: Some(domain::Subject::FileRange {
+                    path: "a.go".into(),
+                    start: 1,
+                    end: 1,
+                    hash: 1,
+                }),
+            }),
+            Box::new(FakeSessions::default()),
+            Box::new(FakeTelemetry::default()),
+            Box::new(NullLogger),
+        );
+        let mut req = ExecutionRequest::new("loop");
+        req.max_turns = 6;
+        req.loop_guard = Some(LoopGuard {
+            warn_after: 2,
+            stop_after: 4,
+            near_repeats: true,
+        });
+        let result = app.execute(&ctx(), req).unwrap();
+        assert_eq!(result.steps, 6);
+    }
+
+    #[test]
+    fn similar_calls_needs_the_same_tool_and_nine_tenths_in_common() {
+        assert!(similar_calls(
+            "shell\u{0}grep -c ax f.go",
+            "shell\u{0}grep -c bx f.go"
+        ));
+        assert!(!similar_calls(
+            "shell\u{0}grep -c ax f.go",
+            "read\u{0}grep -c ax f.go"
+        ));
+        assert!(!similar_calls(
+            "shell\u{0}go test ./internal/extract/",
+            "shell\u{0}go test ./internal/rules/"
+        ));
+    }
+
+    #[test]
+    fn repeat_tracker_folds_digits_and_resets_on_change() {
+        let mut t = RepeatTracker::default();
+        assert_eq!(t.observe("run reached15", "reached15 ok 0.17s"), 1);
+        assert_eq!(t.observe("run reached16", "reached16 ok 0.18s"), 2);
+        assert_eq!(t.observe("edit file", "ok"), 1);
+        assert_eq!(t.observe("run reached17", "reached17 ok 0.2s"), 1);
+        assert_eq!(fold_digits("a12b3.45"), "a#b#.#");
     }
 
     #[test]

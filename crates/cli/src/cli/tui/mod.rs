@@ -1183,6 +1183,9 @@ fn engine_thread(
     };
     app.set_emitter(Box::new(EventBridge(msg_tx.clone())));
     app.set_cancel(cancel.clone());
+    if let Some(runner) = super::check_runner(&cfg) {
+        app.set_check_runner(runner);
+    }
     app.set_pricing(cfg.price_table());
     app.set_context_window(super::resolve_context_window(&cfg).0);
 
@@ -1261,6 +1264,8 @@ fn engine_thread(
                 req.max_turns = cfg.max_turns;
                 req.max_tokens = cfg.max_tokens;
                 req.max_tool_output_chars = cfg.max_tool_output_chars;
+                req.loop_guard = crate::cli::loop_guard(&cfg);
+                req.checks = crate::cli::checks(&cfg);
 
                 let outcome = app.execute(&ctx, req);
                 // A cancelled turn must not poison the next one.
