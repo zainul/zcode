@@ -7,6 +7,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added — opt-in sampling settings, a tool-call loop guard and agent-run checks
+
+All of these are off unless configured, so existing behaviour is unchanged.
+
+- `providers[].extra_body`: a JSON object merged into every request body of
+  that provider, for sampling settings such as `temperature`, `top_p`,
+  `top_k` or `reasoning_effort`. Reserved fields (`model`, `messages`,
+  `stream`, `tools`, `tool_choice`, `max_tokens`, `stream_options`) are
+  never replaced.
+- `loop_guard`: a tool call that returns the same result several times in a
+  row (digits folded) gets a note appended after `warn_after` repeats, and
+  the run stops after `stop_after` repeats. `loop_guard.near_repeats` also
+  counts consecutive calls with no file subject whose arguments are at least
+  90% alike.
+- `checks.after_edit` / `--after-edit` runs a command after each step that
+  changes files and appends its result to that step's tool output.
+- `checks.on_finish` / `--check` runs a command when the model ends its
+  turn; a failure goes back to the model, up to `checks.finish_attempts`
+  times.
+- `shell_full_output` keeps a failed command's stdout and says when it
+  printed nothing.
+
 ## [0.7.1] - 2026-09-30
 
 ### Fixed — tool arguments with small JSON slips were refused
