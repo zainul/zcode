@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.2] - 2026-12-29
+
 ### Added — opt-in sampling settings, a tool-call loop guard and agent-run checks
 
 All of these are off unless configured, so existing behaviour is unchanged.
