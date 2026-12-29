@@ -5,10 +5,10 @@ edition.workspace = true
 publish = false
 
 [dependencies]
-domain = { path = "../crates/domain", version = "0.7.1" }
+domain = { path = "../crates/domain", version = "0.7.2" }
 criterion = "0.5"
-infra-search = { path = "../crates/infra/search", version = "0.7.1" }
-app = { path = "../crates/app", version = "0.7.1" }
+infra-search = { path = "../crates/infra/search", version = "0.7.2" }
+app = { path = "../crates/app", version = "0.7.2" }
 
 [[bench]]
 name = "smoke"

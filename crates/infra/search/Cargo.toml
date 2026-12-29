@@ -7,7 +7,7 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
-domain = { path = "../../domain", version = "0.7.1" }
+domain = { path = "../../domain", version = "0.7.2" }
 ignore = { workspace = true }
 globset = { workspace = true }
 grep-searcher = { workspace = true }
